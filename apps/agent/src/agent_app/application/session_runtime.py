@@ -35,8 +35,8 @@ from agent_app.plugins.prompt.composer import prompt_context_block
 from icarus.core.tools.result_budget import conservative_token_count
 
 
-# 通用的"不加载"插件排斥, 这里目前是为了排除旧的记忆插件, 新插件使用icarus-mem
-_EXCLUDED_BUILTIN_PLUGINS = frozenset({"memory", "knowledge", "relationship"})
+# Evaluation only: exclude both generations of memory plugins.
+_EXCLUDED_BUILTIN_PLUGINS = frozenset({"memory", "knowledge", "relationship", "icarus-mem"})
 
 
 class SessionRuntime(SessionHost):
