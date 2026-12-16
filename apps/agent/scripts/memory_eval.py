@@ -15,7 +15,7 @@ def create_api(
     """Use a dedicated data directory shared only by sessions of this run."""
     model = LLMConfig(
         model_name="deepseek-flash",
-        context_window=100_000,
+        context_window=1_000_000,
         max_tokens=2048,
         temperature=0,
         default_think_level=ThinkMode.LOW,
