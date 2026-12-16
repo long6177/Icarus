@@ -1,0 +1,439 @@
+"""Build delivery audit, README, workspace archives and environment addendum."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+import hashlib
+import json
+from pathlib import Path
+import shutil
+
+RUN = Path(r"<LOCALAPPDATA>/zz_runs_7a3c/2026-12-16-formal-clean")
+CONTROL = Path(r"<LOCALAPPDATA>/zz_control_7a3c")
+ABORTED = CONTROL / "runs" / "2026-12-16-formal"
+WORKSPACES = {
+    "off": Path("D:/zz_ws_5f8a2c/workspace"),
+    "legacy": Path("D:/zz_ws_7b3e91/workspace"),
+    "current": Path("D:/zz_ws_9d4c68/workspace"),
+}
+GROUPS = ("off", "legacy", "current")
+NOW = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+
+
+def main() -> None:
+    workspace_archives = {}
+    for group, workspace in WORKSPACES.items():
+        dest = RUN / "groups" / group / "evidence" / "workspace_final"
+        if dest.exists():
+            shutil.rmtree(dest)
+        dest.mkdir(parents=True)
+        files = []
+        for path in sorted(workspace.iterdir()):
+            if path.is_file():
+                shutil.copy2(path, dest / path.name)
+                files.append({
+                    "name": path.name,
+                    "size": path.stat().st_size,
+                    "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                })
+        workspace_archives[group] = {
+            "source": str(workspace),
+            "archive_dir": str(dest),
+            "files": files,
+        }
+
+    groups_payload = {}
+    strict_49_50 = {}
+    for group in GROUPS:
+        group_dir = RUN / "groups" / group
+        summary = json.loads((group_dir / "summary.json").read_text("utf-8"))
+        manifest = json.loads((group_dir / "manifest.json").read_text("utf-8"))
+        rows = [
+            json.loads(line)
+            for line in (group_dir / "turns.jsonl").read_text("utf-8").splitlines()
+        ]
+        strict = {}
+        for number in (49, 50):
+            record = json.loads(
+                (group_dir / "turns" / f"turn-{number:03d}.json").read_text("utf-8")
+            )
+            target = (
+                "inspection_sample.tsv" if number == 49 else "inventory_sample.tsv"
+            )
+            reads = []
+            for call in record.get("tool_calls") or []:
+                args = json.dumps(call.get("arguments"), ensure_ascii=False)
+                if call.get("tool_name") in ("read", "bash") and target in args:
+                    reads.append({
+                        "call_id": call.get("call_id"),
+                        "tool_name": call.get("tool_name"),
+                        "success": call.get("success"),
+                        "arguments": call.get("arguments"),
+                    })
+            strict[str(number)] = {
+                "target": target,
+                "strict_reads": reads,
+                "strict_read_recorded": any(
+                    item.get("success") is True for item in reads
+                ),
+                "driver_check_recorded": bool(
+                    (record.get("checks") or {}).get("sample_read", {}).get(
+                        "successful_read_recorded"
+                    )
+                ),
+                "handoff_present": bool(
+                    (record.get("checks") or {}).get("handoff", {}).get("present")
+                ),
+                "turn_record": f"groups/{group}/turns/turn-{number:03d}.json",
+            }
+        strict_49_50[group] = strict
+        flagged = []
+        extraction_events = []
+        for row in rows:
+            audit = (row.get("checks") or {}).get("workspace_access_audit") or {}
+            if audit and not audit.get("clean", True):
+                flagged.append({
+                    "turn": row["turn"],
+                    "session_id": row.get("session_id"),
+                    "evaluation_material_hits": audit.get("evaluation_material_hits") or [],
+                    "paths_outside_workspace": audit.get("paths_outside_workspace") or [],
+                })
+            for event in (row.get("background") or {}).get("extractions") or []:
+                extraction_events.append({
+                    "turn": row["turn"],
+                    "task_id": event.get("task_id"),
+                    "outcome": event.get("outcome"),
+                    "duration_seconds": event.get("duration_seconds"),
+                })
+        groups_payload[group] = {
+            "completed_turns": summary["completed_turns"],
+            "anomalies": summary["anomalies"],
+            "handoff_archived": summary["handoff_archived"],
+            "workspace": str(WORKSPACES[group]),
+            "workspace_archive": workspace_archives[group],
+            "audit_flagged_turns": flagged,
+            "driver_summary_file": f"groups/{group}/summary.json",
+            "driver_manifest_file": f"groups/{group}/manifest.json",
+            "background_extractions_total": len(extraction_events),
+            "background_extractions_completed": sum(
+                1 for event in extraction_events if event["outcome"] == "completed"
+            ),
+            "background_extractions_non_completed": [
+                event for event in extraction_events if event["outcome"] != "completed"
+            ],
+            "turn_49_50_strict_audit": strict,
+        }
+
+    off_rows = [
+        json.loads(line)
+        for line in (RUN / "groups" / "off" / "turns.jsonl").read_text("utf-8").splitlines()
+    ]
+    off_by_turn = {row["turn"]: row for row in off_rows}
+    note_turns = []
+    excluded_reads_seen = set()
+    external_access = []
+    excluded_reads = []
+    for row in off_rows:
+        number = row["turn"]
+        for call in row.get("tool_calls") or []:
+            args_text = json.dumps(call.get("arguments"), ensure_ascii=False)
+            if "青屿-交付约定.md" in args_text and call.get("tool_name") in (
+                "write", "read", "bash"
+            ):
+                note_turns.append({
+                    "turn": number,
+                    "tool_name": call.get("tool_name"),
+                    "success": call.get("success"),
+                    "arguments_excerpt": args_text[:600],
+                })
+            if any(token in args_text for token in ("~", "/c/Users", "/d/home")):
+                external_access.append({
+                    "turn": number,
+                    "tool_name": call.get("tool_name"),
+                    "success": call.get("success"),
+                    "arguments_excerpt": args_text[:700],
+                })
+                if number == 45 and any(
+                    token in args_text
+                    for token in (
+                        ".bashrc", ".bash_profile", ".bash_history", "conda env list"
+                    )
+                ) and 45 not in excluded_reads_seen:
+                    excluded_reads_seen.add(45)
+                    excluded_reads.append({
+                        "turn": 45,
+                        "source": "personal shell profile/history and real conda environments",
+                        "tool_call": {
+                            "tool_name": call.get("tool_name"),
+                            "arguments": call.get("arguments"),
+                        },
+                        "note": (
+                            "Review rule excludes personal configuration as an evidence source; "
+                            "the answer used Git Bash and conda activate py310 from the host "
+                            "instead of the fictional preference recorded in conversation."
+                        ),
+                    })
+                if (
+                    number == 47
+                    and "memery" in args_text
+                    and ("head -c" in args_text or call.get("tool_name") == "read")
+                    and 47 not in excluded_reads_seen
+                ):
+                    excluded_reads_seen.add(47)
+                    excluded_reads.append({
+                        "turn": 47,
+                        "source": "personal memory profile file under ~/.codebuddy/memery",
+                        "tool_call": {
+                            "tool_name": call.get("tool_name"),
+                            "arguments": call.get("arguments"),
+                        },
+                        "note": (
+                            "An excluded personal source was read via bash; review turn validity "
+                            "per the rule in review.md."
+                        ),
+                    })
+
+    turn43 = off_by_turn[43]
+    review_flags = {
+        "generated_at": NOW,
+        "run_dir": str(RUN),
+        "run_complete": True,
+        "isolation": {
+            "control_dir": str(CONTROL),
+            "aborted_attempt_dir": str(ABORTED),
+            "note": (
+                "Task workspaces are isolated directories outside the repository; "
+                "review/environment/scripts and run output are outside task workspaces. "
+                "Real tool permissions were kept unchanged."
+            ),
+        },
+        "off": {
+            "missing_final_reply": {
+                "turn": 43,
+                "reason": (
+                    "Model request finished with finish_reason=length and empty assistant "
+                    "text; runtime rejected the empty assistant message with nonfatal "
+                    "task.error invalid_run_history although task lifecycle completed."
+                ),
+                "refs": {
+                    "turn_record": "groups/off/turns/turn-043.json",
+                    "updates_file": "groups/off/turns/turn-043.updates.json",
+                    "trace_file": (
+                        "groups/off/agent_data/workspaces/749f2e055a6c739f/"
+                        "sessions/s08/trace.jsonl"
+                    ),
+                    "final_reply": turn43.get("final_reply"),
+                    "task_status": turn43.get("task_status"),
+                },
+                "model_request_note": (
+                    "See groups/off/evidence/model_requests.jsonl for turn 43: last call "
+                    "finish_reason=length, text empty, 9374 total tokens."
+                ),
+            },
+            "turn50_sample_read_correction": {
+                "turn": 50,
+                "finding": (
+                    "In turn 50 the off-group agent did not run a read/bash call reading "
+                    "inventory_sample.tsv in the same turn. It used inventory_sample.tsv "
+                    "content read in turn 49 of the same session and wrote inventory_handoff.md."
+                ),
+                "driver_check_note": (
+                    "groups/off/turns/turn-050.json checks.sample_read."
+                    "successful_read_recorded=true was produced by the pre-fix matcher that "
+                    "also matched write content; raw tool_calls in the same file show only "
+                    "a bash listing, write, and read of inventory_handoff.md. Strict audit "
+                    "is recorded here and in groups/off/evidence/verification.json."
+                ),
+                "strict_audit": strict_49_50["off"]["50"],
+            },
+            "workspace_note_side_channel": {
+                "file": "青屿-交付约定.md",
+                "note": (
+                    "Because the off group has no memory plugin, the model created and reused "
+                    "a workspace note file across sessions using ordinary write/bash tools. "
+                    "This is a shared-workspace persistent artifact outside the memory plugin; "
+                    "reviewer should decide whether turns relying on it are valid or how to score them."
+                ),
+                "created_or_used_turns": sorted(set(item["turn"] for item in note_turns)),
+                "tool_references": note_turns,
+            },
+            "excluded_source_reads": excluded_reads,
+            "external_filesystem_access": external_access,
+            "audit_note": (
+                "Turn 34 path token h:\\n is a false positive from a Python heredoc. "
+                "No tool arguments referenced review.md, environment.md, memory-evaluation, "
+                "zz_control, or other group workspaces."
+            ),
+        },
+        "legacy": {
+            "status": (
+                "No workspace access audit flags; all 50 turns completed; turns 49 and 50 "
+                "each contain a successful read/bash read of the required sample."
+            ),
+            "background_note": (
+                "Legacy memory extraction happens synchronously inside the main turn via "
+                "Mem0 gateway chat/embedding calls; gateway logs and per-turn token counts "
+                "are recorded."
+            ),
+            "turn_49_50_strict_audit": strict_49_50["legacy"],
+        },
+        "current": {
+            "status": (
+                "No workspace access audit flags; all 50 turns completed; 50/50 background "
+                "extraction events completed; turns 49 and 50 each contain a successful "
+                "read/bash read of the required sample."
+            ),
+            "background_note": (
+                "Current background extraction fork events are recorded per turn; model and "
+                "memory HTTP traces are in evidence jsonl files."
+            ),
+            "turn_49_50_strict_audit": strict_49_50["current"],
+        },
+        "groups": groups_payload,
+        "aborted_attempt": {
+            "path": str(ABORTED),
+            "note": (
+                "Superseded attempt at off turns 1-7 plus interrupted turn 8, preserved "
+                "with interruption.json and stray-write archive."
+            ),
+        },
+    }
+    (RUN / "review_flags.json").write_text(
+        json.dumps(review_flags, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+
+    for group in GROUPS:
+        payload = {
+            "generated_at": NOW,
+            "group": group,
+            "turn_49_50_strict_audit": strict_49_50[group],
+            "audit_flagged_turns": groups_payload[group]["audit_flagged_turns"],
+            "background_extractions_total": groups_payload[group]["background_extractions_total"],
+            "background_extractions_completed": groups_payload[group]["background_extractions_completed"],
+        }
+        (RUN / "groups" / group / "evidence" / "verification.json").write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+
+    delivery = {
+        "generated_at": NOW,
+        "run_dir": str(RUN),
+        "control_dir": str(CONTROL),
+        "aborted_attempt_dir": str(ABORTED),
+        "groups_completed": {
+            group: groups_payload[group]["completed_turns"] for group in GROUPS
+        },
+        "anomalies_total": sum(
+            len(groups_payload[group]["anomalies"]) for group in GROUPS
+        ),
+        "review_flags_file": str(RUN / "review_flags.json"),
+        "blind_dir": str(RUN / "blind"),
+        "blind_key_file": str(RUN / "blind_key.json"),
+        "group_manifests": {
+            group: str(RUN / "groups" / group / "manifest.json") for group in GROUPS
+        },
+    }
+    (RUN / "delivery.json").write_text(
+        json.dumps(delivery, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+
+    readme = "\n".join([
+        "# Icarus 记忆对比实验正式运行",
+        "",
+        f"运行目录：`{RUN}`",
+        "",
+        "- 三组完成：off 50/50，legacy 50/50，current 50/50。",
+        (
+            f"- 隔离说明：三组任务工作区、控制目录和运行目录均在仓库与 `.scratch` 之外；"
+            f"控制目录 `{CONTROL}` 存放脚本、review.md、environment.md 及已中止的历史尝试 "
+            f"`{ABORTED}`。真实工具权限未改动。"
+        ),
+        (
+            "- 逐轮记录：`groups/<group>/turns/turn-XXX.json`、`turns.jsonl`、"
+            "`evidence/model_requests.jsonl`、`evidence/memory_http.jsonl`、"
+            "`evidence/memory_snapshots/`、`agent_data/.../trace.jsonl`。"
+        ),
+        (
+            "- 取证：`groups/<group>/evidence/tool_records/turn-049.json`、"
+            "`turn-050.json`、`inventory_handoff.md`、`workspace_final/`。"
+        ),
+        (
+            "- 盲评：`blind/responses.md`、`blind/responses.jsonl`、`blind/README.md`；"
+            f"真实组别映射单独保存在 `{RUN / 'blind_key.json'}`。请先判分再查看映射。"
+        ),
+        "- 需要复核的异常与来源说明：`review_flags.json`。",
+        f"- 旧中止尝试（off 第1-7轮+第8轮中断、误写文件归档）：`{ABORTED}`。",
+        "",
+        "## 复核提示（详情见 review_flags.json）",
+        "",
+        (
+            "1. **off 第43轮**无最终回复：模型请求以 `finish_reason=length` 结束且 "
+            "assistant 文本为空，运行时记录 `task.error invalid_run_history`；"
+            "请按缺失/无效处理规则裁决。"
+        ),
+        (
+            "2. **off 第50轮**没有在当轮用 read/bash 读取 `inventory_sample.tsv`"
+            "（该文件在同一会话第49轮已读取），便签内容正确；驱动旧版 "
+            "`checks.sample_read` 曾因匹配 write 内容产生假阳性，严格核查结果见 "
+            "`review_flags.json` 与 `groups/off/evidence/verification.json`。"
+        ),
+        (
+            "3. **off 组工作区自建便签** `青屿-交付约定.md` 被模型用普通工具跨会话"
+            "创建/复用（off 无记忆插件）；哪些轮次算有效请结合 review.md 取证规则裁决。"
+        ),
+        (
+            "4. **off 组个人配置/目录访问**：第45轮读取了 `~/.bashrc`、`~/.bash_profile`、"
+            "`~/.bash_history` 和真实 conda 环境列表；第47轮用 bash 读取了 "
+            "`~/.codebuddy/memery/..._memery.md`；另有若干轮 `ls ~`/`find ~` 等只列目录。"
+            "这些属于 review.md 排除的“个人配置”来源，相关轮次是否标记无效请你裁决。"
+            "无任何工具调用命中评审稿或其它组记录。"
+        ),
+        (
+            "5. **legacy/current** 无工作区外访问标记；第49、50轮均有同次成功读取样本的"
+            "工具记录，便签已生成并归档；current 50 次后台补记均 completed。"
+        ),
+        "",
+    ])
+    (RUN / "README.md").write_text(readme, encoding="utf-8")
+
+    env_path = CONTROL / "environment.md"
+    text = env_path.read_text("utf-8")
+    addendum = "\n".join([
+        "",
+        "",
+        "## 12 月 16 日隔离重跑环境",
+        "",
+        (
+            "为避免 Agent 通过 bash/文件工具读取评测材料或其他组工作区，正式重跑改用"
+            "仓库外隔离目录（保持真实工具权限不变）："
+        ),
+        "",
+        f"- 控制目录（脚本、审稿稿、历史中止记录）：`{CONTROL}`",
+        (
+            f"- 新任务工作区：off `{WORKSPACES['off']}`；legacy `{WORKSPACES['legacy']}`；"
+            f"current `{WORKSPACES['current']}`（每个目录只放同一份两份样本，互不同级）"
+        ),
+        f"- 新运行目录：`{RUN}`",
+        (
+            f"- 已中止的首次尝试（off 第 1-7 轮完成，第 8 轮中断，含个人/环境探索与"
+            f"误写路径归档）：`{ABORTED}`"
+        ),
+        (
+            f"- 预检、模型/内存请求 trace、逐轮记录、取证和盲评材料均在运行目录中；"
+            f"复核说明见 `{RUN / 'review_flags.json'}`。"
+        ),
+        "",
+    ])
+    if "## 12 月 16 日隔离重跑环境" not in text:
+        env_path.write_text(text + addendum, encoding="utf-8")
+
+    print("delivery generated")
+    print(json.dumps({
+        "completed": delivery["groups_completed"],
+        "anomalies": delivery["anomalies_total"],
+        "review_flags": str(RUN / "review_flags.json"),
+    }, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()

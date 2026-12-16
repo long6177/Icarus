@@ -1,0 +1,84 @@
+services:
+  embedding-proxy:
+    environment:
+      GROUP: legacy
+  graph:
+    entrypoint: ["sh", "-ec"]
+    environment:
+      REDISCLI_AUTH: ${GRAPH_PASS:?}
+    command:
+      - exec redis-server --dir /var/lib/falkordb/data --appendonly yes --loadmodule /var/lib/falkordb/bin/falkordb.so --requirepass "$$REDISCLI_AUTH"
+  mem0:
+    image: icarus-eval-mem0:ab0c2dd
+    ports: ["127.0.0.1:18888:8000"]
+    depends_on:
+      postgres: {condition: service_healthy}
+      embedding-proxy: {condition: service_healthy}
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_USER: eval
+      POSTGRES_PASSWORD: ${DB_PASS:?}
+      POSTGRES_DB: eval
+      APP_DB_NAME: eval
+      HISTORY_DB_PATH: /history/history.db
+      JWT_SECRET: ${JWT:?}
+      ADMIN_API_KEY: ${MEM0_TOKEN:?}
+      MEM0_TELEMETRY: "false"
+      OPENAI_BASE_URL: http://embedding-proxy:8080/v1
+      OPENAI_API_KEY: unused-local-placeholder
+      MEM0_DEFAULT_LLM_MODEL: deepseek-flash
+      MEM0_DEFAULT_EMBEDDER_PROVIDER: openai
+      MEM0_DEFAULT_EMBEDDER_MODEL: BAAI/bge-m3
+      MEM0_DEFAULT_EMBEDDING_DIMS: "1024"
+    volumes: ["history:/history"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/openapi.json',timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+  openkb:
+    image: openkb-dev-openkb:latest
+    ports: ["127.0.0.1:17566:7566"]
+    volumes: ["kb:/data"]
+    environment:
+      OPENKB_CONFIG_DIR: /data/config
+      OPENKB_KB_ROOT: /data/kbs
+      OPENKB_ICARUS_DEFAULT_KB: icarus-eval
+      OPENKB_ICARUS_MODEL: openai/deepseek-flash
+      OPENKB_API_TOKEN: ${KB_TOKEN:?}
+      LLM_API_KEY: unused-local-placeholder
+      OPENAI_API_BASE: http://embedding-proxy:8080/v1
+    healthcheck:
+      test: ["CMD","python","-c","import urllib.request; urllib.request.urlopen('http://127.0.0.1:7566/openapi.json',timeout=3)"]
+      interval: 5s
+      timeout: 4s
+      retries: 20
+  rela-mem:
+    image: rela-mem:dev
+    volumes: ["${EVAL_WORKTREES:?}/mem-eval-legacy/Icarus/apps/rela-mem/settings.example.json:/app/settings.json:ro"]
+    ports: ["127.0.0.1:18767:8767"]
+    depends_on:
+      postgres: {condition: service_healthy}
+      graph: {condition: service_healthy}
+    environment:
+      RELA_MEM_CONFIG: /app/settings.json
+      RELA_MEM_PG_HOST: postgres
+      RELA_MEM_PG_PORT: 5432
+      RELA_MEM_PG_DATABASE: eval
+      RELA_MEM_PG_USER: eval
+      RELA_MEM_PG_SCHEMA: rela
+      RELA_MEM_PG_PASSWORD: ${DB_PASS:?}
+      RELA_MEM_API_TOKEN: ${RELA_TOKEN:?}
+      RELA_MEM_FALKORDB_HOST: graph
+      RELA_MEM_FALKORDB_PORT: 6379
+      RELA_MEM_FALKORDB_GRAPH: eval_legacy
+      RELA_MEM_FALKORDB_PASSWORD: ${GRAPH_PASS:?}
+    command: ["sh","-ec","python scripts/manage.py init-postgres && python scripts/manage.py init-graph && exec python scripts/manage.py serve"]
+    healthcheck:
+      test: ["CMD","python","-c","import urllib.request; urllib.request.urlopen('http://127.0.0.1:8767/healthz',timeout=3)"]
+      interval: 5s
+      timeout: 4s
+      retries: 20
+volumes:
+  history:
+  kb:

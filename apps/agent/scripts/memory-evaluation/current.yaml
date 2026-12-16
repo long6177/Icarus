@@ -1,0 +1,29 @@
+services:
+  postgres:
+    volumes:
+      - ${EVAL_WORKTREES:?}/mem-eval-current/Icarus/apps/icarus-mem/migrations/0001_init.sql:/docker-entrypoint-initdb.d/schema.sql:ro
+  icarus-mem:
+    image: icarus-mem-local:aa62d20
+    depends_on:
+      postgres: {condition: service_healthy}
+      graph: {condition: service_healthy}
+      embedding-proxy: {condition: service_healthy}
+    ports: ["127.0.0.1:18083:8081"]
+    environment:
+      GIN_MODE: release
+      ICARUS_MEM_SERVER_HOST: 0.0.0.0
+      ICARUS_MEM_DATABASE_DSN: postgres://eval:${DB_PASS:?}@postgres:5432/eval?sslmode=disable
+      ICARUS_MEM_FALKORDB_ADDRESS: graph:6379
+      ICARUS_MEM_FALKORDB_GRAPH: eval_current
+      ICARUS_MEM_WIKI_DIR: /var/lib/icarus-mem/wiki
+      ICARUS_MEM_EMBEDDING_URL: http://embedding-proxy:8080/v1/embeddings
+      ICARUS_MEM_EMBEDDING_MODEL: BAAI/bge-m3
+      ICARUS_MEM_EMBEDDING_TIMEOUT: 25s
+    volumes: ["wiki:/var/lib/icarus-mem"]
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8081/api/domain/channels | grep -q '\"code\":0'"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+volumes:
+  wiki:
